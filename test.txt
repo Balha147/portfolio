@@ -1,0 +1,267 @@
+import {
+  ChangeDetectionStrategy, Component, PLATFORM_ID, TemplateRef, computed, inject, input, output, signal, viewChild,
+} from '@angular/core';
+import { DOCUMENT, NgTemplateOutlet, isPlatformBrowser } from '@angular/common';
+// TODO: adapter les chemins d'import à votre workspace
+import { DSPopoverModule } from '@mh/ds-tools/ds-popover';
+import { DsModalService } from '@mh/ds-tools/ds-modal';
+import { SpaceItem, SpaceSelection, SpaceViewModel, UrlPolicy } from './spaces-menu.model';
+import {
+  findLongestPrefixMatch, isHttpUrl, mergeUrlPolicy, normalizeTarget, parseAllowedUrl, parseUrl, relForTarget,
+} from './spaces-url.utils';
+
+const DEFAULT_CLASSIC_ICON = 'dsicon-chevron-gauche';
+/** Mobile = Bootstrap < md, comme les utilitaires `d-md-*` du template. */
+const MOBILE_MEDIA_QUERY = '(max-width: 767.98px)';
+
+/** Sous-ensemble de l'API de DsPopoverDirective utilisé ici (évite d'importer la classe). */
+interface PopoverHandle {
+  toggle(): void;
+  close(): void;
+}
+
+type ModalHandle = ReturnType<DsModalService['open']>;
+
+/** Espace dont l'URL a passé la validation (parsing + politique de sécurité). */
+interface ValidSpace {
+  readonly id: string;
+  readonly url: URL;
+  readonly item: SpaceItem;
+}
+
+/**
+ * Desktop : popover du design system (dsPopover), aligné sous le bouton.
+ * Mobile  : modale du design system (DsModalService), avec backdrop.
+ * La logique URL est dans spaces-url.utils.ts.
+ */
+@Component({
+  selector: 'app-spaces-menu',
+  standalone: true,
+  imports: [NgTemplateOutlet, DSPopoverModule],
+  templateUrl: './spaces-menu.component.html',
+  styleUrl: './spaces-menu.component.scss',
+  changeDetection: ChangeDetectionStrategy.OnPush,
+})
+export class SpacesMenuComponent {
+  private readonly doc = inject(DOCUMENT);
+  private readonly isBrowser = isPlatformBrowser(inject(PLATFORM_ID));
+  private readonly modalService = inject(DsModalService);
+
+  /** Directive dsPopover du bouton, reçue du template au clic (échoue bruyamment si absente). */
+  private popoverRef: PopoverHandle | null = null;
+  private readonly modalTpl = viewChild.required<TemplateRef<unknown>>('modalTpl');
+  private modalRef: ModalHandle | null = null;
+
+  readonly title = input.required<string>();
+  readonly triggerLabel = input.required<string>();
+  readonly spaces = input.required<readonly SpaceItem[]>();
+  readonly currentSpaceId = input<string | undefined>(undefined);
+  /** URL courante ; si absente, lue côté navigateur uniquement (null en SSR). */
+  readonly currentUrl = input<string | undefined>(undefined);
+  /** Politique de sécurité des URLs (protocoles + liste blanche de hostnames/origines). */
+  readonly urlPolicy = input<Partial<UrlPolicy> | undefined>(undefined);
+
+  readonly spaceSelected = output<SpaceSelection>();
+  readonly openedChange = output<boolean>();
+
+  readonly isOpen = signal(false);
+  readonly classicIcon = DEFAULT_CLASSIC_ICON;
+
+  private readonly policy = computed(() => mergeUrlPolicy(this.urlPolicy()));
+
+  /** URL du navigateur, `null` en SSR. Relue à chaque ouverture (popover ou modale). */
+  private readonly browserHref = computed<string | null>(() => {
+    void this.isOpen(); // dépendance volontaire : navigation SPA entre deux ouvertures
+    return this.isBrowser ? this.doc.location.href : null;
+  });
+
+  /** `currentUrl()` si fourni, sinon l'URL du navigateur ; `null` si inexploitable. */
+  private readonly currentParsedUrl = computed<URL | null>(() => {
+    const base = this.browserHref();
+    const raw = this.currentUrl() || base;
+    if (!raw) return null;
+    const url = parseUrl(raw, base);
+    return url && isHttpUrl(url) ? url : null;
+  });
+
+  /** Les espaces dont l'URL est invalide ou non autorisée sont écartés. */
+  private readonly validSpaces = computed<readonly ValidSpace[]>(() => {
+    const policy = this.policy();
+    const base = this.browserHref();
+    return this.spaces().flatMap((item) => {
+      const url = parseAllowedUrl(item.url, policy, base);
+      return url ? [{ id: item.id, url, item }] : [];
+    });
+  });
+
+  /** Espace courant : id explicite, sinon meilleur match d'URL (préfixe le plus long). */
+  private readonly resolvedCurrentId = computed<string | null>(() => {
+    const explicit = this.currentSpaceId();
+    if (explicit) return explicit;
+    const current = this.currentParsedUrl();
+    return current ? (findLongestPrefixMatch(this.validSpaces(), current)?.id ?? null) : null;
+  });
+
+  /**
+   * Le type d'affichage est dérivé de l'appartenance au title() :
+   * une `card` ne peut donc jamais exister en dehors du title().
+   * `url` est remplacée par l'URL validée/normalisée.
+   */
+  private readonly items = computed<readonly SpaceViewModel[]>(() => {
+    const currentId = this.resolvedCurrentId();
+    return this.validSpaces().map(({ item, url }): SpaceViewModel => {
+      const target = normalizeTarget(item.target);
+      return {
+        ...item,
+        url: url.href,
+        target,
+        rel: relForTarget(target),
+        displayType: item.belongsToTitle ? 'card' : 'classic',
+        isCurrent: item.id === currentId,
+      };
+    });
+  });
+
+  readonly cardItems = computed(() => this.items().filter((i) => i.displayType === 'card'));
+  readonly classicItems = computed(() => this.items().filter((i) => i.displayType === 'classic'));
+
+  /** Le title() est coloré lorsqu'un lien `card` est actif. */
+  readonly isTitleActive = computed(() => this.cardItems().some((i) => i.isCurrent));
+
+  /** Clic sur le déclencheur : modale en mobile, popover sinon (triggers="manual"). */
+  onTriggerClick(popover: PopoverHandle): void {
+    if (this.isMobile()) {
+      this.openModal();
+    } else {
+      this.popoverRef = popover;
+      popover.toggle();
+    }
+  }
+
+  onSelect(item: SpaceViewModel): void {
+    this.spaceSelected.emit({ id: item.id, url: item.url, target: item.target });
+    this.closeAll();
+  }
+
+  /** Appelé par les événements (shown) / (hidden) du popover. */
+  setOpen(value: boolean): void {
+    if (this.isOpen() === value) return;
+    this.isOpen.set(value);
+    this.openedChange.emit(value);
+  }
+
+  private openModal(): void {
+    if (this.modalRef) return;
+    // windowClass toujours fourni : DsModalService l'interpole tel quel ("ds-modal undefined" sinon).
+    const ref = this.modalService.open(this.modalTpl(), { centered: true, windowClass: 'spaces-menu-modal' });
+    this.modalRef = ref;
+    this.setOpen(true);
+
+    const onClosed = (): void => {
+      if (this.modalRef === ref) {
+        this.modalRef = null;
+        this.setOpen(false);
+      }
+    };
+    ref.result.then(onClosed, onClosed); // fermeture (close) ou rejet (dismiss : backdrop, Échap)
+  }
+
+  private closeAll(): void {
+    this.popoverRef?.close();
+    this.modalRef?.close();
+  }
+
+  private isMobile(): boolean {
+    return this.isBrowser && !!this.doc.defaultView?.matchMedia(MOBILE_MEDIA_QUERY).matches;
+  }
+}
+--------------------------
+<div class="spaces-menu d-inline-block">
+  <!-- Desktop : popover (dsPopover, ouverture pilotée par onTriggerClick) ; mobile : modale -->
+  <button
+    type="button"
+    class="spaces-menu__trigger btn d-flex align-items-center gap-2"
+    #pop="dsPopover"
+    popoverClass="spaces-menu-popover"
+    [dsPopover]="popoverTpl"
+    triggers="manual"
+    autoClose="outside"
+    container="body"
+    placement="bottom-end"
+    [attr.aria-expanded]="isOpen()"
+    aria-haspopup="true"
+    (shown)="setOpen(true)"
+    (hidden)="setOpen(false)"
+    (click)="onTriggerClick(pop)"
+  >
+    <span class="spaces-menu__trigger-label">{{ triggerLabel() }}</span>
+
+    <!-- Desktop : icône fixe -->
+    <i class="dsicon dsicon-carreau d-none d-md-inline-block" aria-hidden="true"></i>
+
+    <!-- Mobile : carreau fermé / croix ouvert -->
+    @if (isOpen()) {
+      <i class="dsicon dsicon-times d-md-none" aria-hidden="true"></i>
+    } @else {
+      <i class="dsicon dsicon-carreau d-md-none" aria-hidden="true"></i>
+    }
+  </button>
+</div>
+
+<ng-template #popoverTpl>
+  <div class="spaces-menu__panel" role="menu">
+    <ng-container [ngTemplateOutlet]="panelContent" />
+  </div>
+</ng-template>
+
+<ng-template #modalTpl>
+  <div class="spaces-menu__panel spaces-menu__panel--modal" role="menu">
+    <ng-container [ngTemplateOutlet]="panelContent" />
+  </div>
+</ng-template>
+
+<!-- Contenu commun au popover et à la modale -->
+<ng-template #panelContent>
+  <!-- Groupe du title() : uniquement des cartes -->
+  @if (cardItems().length) {
+    <p
+      class="spaces-menu__title fw-bold mb-3"
+      [class.corail_mh_brand]="isTitleActive()"
+      [class.noir]="!isTitleActive()"
+    >{{ title() }}</p>
+
+    @for (item of cardItems(); track item.id) {
+      @if (item.isCurrent) {
+        <span class="spaces-menu__card spaces-menu__card--disabled"
+              role="menuitem" aria-disabled="true" aria-current="page">
+          <span class="spaces-menu__label">{{ item.label }}</span>
+          @if (item.icon) { <i [class]="'dsicon ' + item.icon" aria-hidden="true"></i> }
+        </span>
+      } @else {
+        <!-- Non actif : texte noir, seule l'icône est en corail_mh_brand -->
+        <a class="spaces-menu__card noir" role="menuitem"
+           [href]="item.url" [attr.target]="item.target" [attr.rel]="item.rel"
+           (click)="onSelect(item)">
+          <span class="spaces-menu__label">{{ item.label }}</span>
+          @if (item.icon) { <i class="corail_mh_brand" [class]="'dsicon ' + item.icon" aria-hidden="true"></i> }
+        </a>
+      }
+    }
+  }
+
+  <!-- Hors title() : liens classiques -->
+  @for (item of classicItems(); track item.id) {
+    <a class="spaces-menu__classic" role="menuitem"
+       [class.corail_mh_brand]="item.isCurrent"
+       [class.noir]="!item.isCurrent"
+       [attr.aria-current]="item.isCurrent ? 'page' : null"
+       [href]="item.url" [attr.target]="item.target" [attr.rel]="item.rel"
+       (click)="onSelect(item)">
+      <span class="spaces-menu__label">{{ item.label }}</span>
+      <!-- L'icône disparaît à l'état actif -->
+      @if (!item.isCurrent) {
+        <i [class]="'dsicon ' + (item.icon ?? classicIcon)" aria-hidden="true"></i>
+      }
+    </a>
+  }
+</ng-template>
