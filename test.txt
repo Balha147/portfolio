@@ -1,0 +1,197 @@
+# SpaceSwitcherService
+
+Service qui prépare les données du menu **« Mes Espaces Client »** (composant `ds-space-switcher`) pour le projet PPA.
+
+Il décide **quoi afficher** (groupes, liens, espace courant) et **comment naviguer** au clic. Le composant `ds-space-switcher` ne fait qu'afficher ce que le service lui donne.
+
+---
+
+## 1. Pourquoi ce service ?
+
+Principe de responsabilité unique :
+
+| Qui | Responsabilité |
+|---|---|
+| `ds-space-switcher` (bibliothèque `ds-tools`) | Afficher des groupes de liens. Aucune règle métier, aucun code `PAR_*`. |
+| `buildMalakoffHumanisGroup` (preset, bibliothèque `ds-tools`) | Règle commune Malakoff Humanis : 2 liens, 1 lien ou aucun. Il ne connaît pas les codes `PAR_*`, seulement des URLs déjà résolues. |
+| **`SpaceSwitcherService` (ce service)** | Règles propres au projet : droits, univers, URLs, cibles de navigation, espace courant. |
+| `app.component.ts` | Brancher le résultat du service sur le template. |
+
+Conséquence : si un code, un univers ou un lien change, **on modifie ce service uniquement**, jamais le composant ni `app.component`.
+
+---
+
+## 2. API
+
+| Méthode | Retour | Rôle |
+|---|---|---|
+| `buildGroups()` | `readonly SpaceGroup[]` | Construit les groupes à afficher. Liste vide = rien à afficher. |
+| `resolveCurrentSpaceId()` | `string \| undefined` | Id de l'espace courant (celui qui sera marqué comme actif). |
+| `handleSelection(selection)` | `void` | Gère le clic sur un lien (navigation interne par le Router, ou comportement natif). |
+
+Le service est **sans état** : il relit les droits et les univers à chaque appel.
+
+### Dépendances
+
+| Dépendance | Utilisation |
+|---|---|
+| `UserService.hasAppRights(...rights)` | Vérifie les droits `PAR_ECP` / `PAR_PPE` (vrai si **tous** les droits demandés sont présents). |
+| `AccountUniverseService` | `getUniverses()` (univers du JDD) et `getCurrentUniverse()`. |
+| `Router`, `Location` | Construction des URLs d'univers et navigation interne. |
+| `DOCUMENT` | Origine et base de l'application pour analyser les URLs. |
+| `environment.urlEpargne` | URL de l'application Épargne (définie par environnement dans `env.js`). |
+
+---
+
+## 3. Règles de gestion
+
+### RG1 : groupe Malakoff Humanis (piloté uniquement par les droits)
+
+| Droits de l'utilisateur | Affichage |
+|---|---|
+| `PAR_ECP` **et** `PAR_PPE` | Titre **« Malakoff Humanis »** + 2 cards : **Santé & Prév** et **Épargne** |
+| **un seul** des deux | **Pas de titre**, 1 lien classique **« Malakoff Humanis »** |
+| aucun des deux | Rien pour ce groupe |
+
+Cibles des liens :
+
+| Lien | URL | Ouverture |
+|---|---|---|
+| Santé & Prév | URL de l'univers `MALAKOFF_HUMANIS` (route interne `#/auth/chargement-univers/...`) | même onglet |
+| Épargne | `environment.urlEpargne` | **nouvel onglet** (`_blank`) |
+| Lien unique « Malakoff Humanis » avec `PAR_ECP` seul | URL de l'univers `MALAKOFF_HUMANIS` | même onglet |
+| Lien unique « Malakoff Humanis » avec `PAR_PPE` seul | `environment.urlEpargne` | **nouvel onglet** |
+
+### RG2 : l'univers `MALAKOFF_HUMANIS` est toujours ignoré
+
+L'univers `MALAKOFF_HUMANIS` de la liste des univers n'est **jamais** affiché comme lien d'univers. Il est entièrement représenté par le groupe Malakoff Humanis (RG1), donc il ne crée pas de doublon.
+
+### RG3 : autres univers
+
+Tous les autres univers du JDD (par exemple `MOBILITE_MUTUELLE`) sont affichés en **liens classiques**, sans titre.
+
+### RG4 : composition des groupes et ordre
+
+| Situation | Résultat |
+|---|---|
+| Malakoff en **cards** (2 droits) | Groupe Malakoff, puis un groupe `classic-universes` (s'il y a d'autres univers) |
+| Malakoff en **lien classique** (1 droit) | **Un seul groupe classique** : lien Malakoff, puis les autres univers |
+| Pas de Malakoff (aucun droit) | Un seul groupe `classic-universes` (s'il y a des univers) |
+| Rien à afficher | `[]` : le parent masque le menu |
+
+Le groupe Malakoff est toujours **en premier**.
+
+### RG5 : espace courant
+
+`resolveCurrentSpaceId()` retourne :
+
+| Univers courant | Droits | Résultat |
+|---|---|---|
+| autre que `MALAKOFF_HUMANIS` | indifférent | l'id de l'univers |
+| `MALAKOFF_HUMANIS` | `PAR_ECP` + `PAR_PPE` | `'mh-sante-prev'` (card Santé & Prév) |
+| `MALAKOFF_HUMANIS` | `PAR_ECP` seul | `'mh'` (lien unique Malakoff) |
+| `MALAKOFF_HUMANIS` | sans `PAR_ECP` | l'univers tel quel (aucun item ne correspond, donc aucun espace marqué) |
+| aucun univers courant | indifférent | `undefined` |
+
+L'espace courant est affiché en couleur de marque ; une card courante est désactivée et non cliquable.
+
+### Exemples complets
+
+| Droits | Univers du JDD | Affichage |
+|---|---|---|
+| `PAR_ECP` + `PAR_PPE` | MH | Titre + 2 cards |
+| `PAR_ECP` + `PAR_PPE` | MH, MOBILITE_MUTUELLE | Titre + 2 cards, puis lien « Mobilité mutuelle » |
+| `PAR_ECP` | MH | Lien « Malakoff Humanis » |
+| `PAR_ECP` | MH, MOBILITE_MUTUELLE | Liens « Malakoff Humanis » et « Mobilité mutuelle » (un seul groupe) |
+| `PAR_PPE` | MH, MOBILITE_MUTUELLE | Liens « Malakoff Humanis » (vers Épargne, nouvel onglet) et « Mobilité mutuelle » |
+| aucun | MH, MOBILITE_MUTUELLE | Lien « Mobilité mutuelle » uniquement |
+| aucun | MH | Rien (menu masqué) |
+
+---
+
+## 4. Navigation au clic (`handleSelection`)
+
+Le composant émet `spaceSelected` avec `{ id, url, target, event }`. Le service décide :
+
+1. `target === '_blank'` : **rien** (le navigateur ouvre le nouvel onglet).
+2. URL de **même origine** avec une route par hash (`#/...`) : `event.preventDefault()` puis `router.navigateByUrl(route)`. La navigation se fait sans rechargement de la page.
+3. Autre cas (autre origine, pas de route par hash, URL invalide) : **comportement natif** du navigateur, aucune erreur levée.
+
+Les URLs internes sont relatives (`#/auth/...`) : elles sont analysées avec `document.baseURI` comme base.
+
+---
+
+## 5. Intégration dans `app.component.ts`
+
+```ts
+private readonly spaceSwitcher = inject(SpaceSwitcherService);
+private readonly router = inject(Router);
+
+// Univers et droits peuvent changer après une navigation : on recalcule à chaque fin de navigation.
+private readonly navigationEnd = toSignal(
+  this.router.events.pipe(filter((event) => event instanceof NavigationEnd)),
+);
+
+readonly spaceSwitcherGroups = computed(() => {
+  this.navigationEnd();
+  return this.spaceSwitcher.buildGroups();
+});
+
+readonly currentSpaceId = computed(() => {
+  this.navigationEnd();
+  return this.spaceSwitcher.resolveCurrentSpaceId();
+});
+
+onSpaceSelected(selection: SpaceSelection): void {
+  this.spaceSwitcher.handleSelection(selection);
+}
+```
+
+```html
+@if (isAuthenticated && spaceSwitcherGroups().length > 0) {
+  <div class="space-switcher-bar gris_dark_bg">
+    <ds-space-switcher
+      [groups]="spaceSwitcherGroups()"
+      [currentSpaceId]="currentSpaceId()"
+      (spaceSelected)="onSpaceSelected($event)" />
+  </div>
+}
+```
+
+> Le `<div>` remplace l'ancien `<nav>` : le composant rend déjà son propre `<nav>` (accessibilité), deux navigations imbriquées seraient annoncées deux fois.
+
+---
+
+## 6. Ajouter ou modifier un comportement
+
+| Besoin | Où | Comment |
+|---|---|---|
+| Nouvel univers | Rien à faire | Il apparaît automatiquement en lien classique (RG3). Seul son libellé est à ajouter dans `universeLabel`. |
+| Nouveau lien projet (hors univers) | `buildGroups()` | Ajouter un `SpaceItem` aux `universeItems` ou un nouveau groupe `SpaceGroup`. |
+| Nouveau code de droit | Constantes en haut du service | Ajouter la constante et la condition correspondante. Le composant n'est pas modifié. |
+| Lien externe | Résolution de l'item | Ajouter `target: '_blank'` (le composant ajoute `rel="noopener noreferrer"`). |
+| Nouveau mode d'affichage (ex. `'tile'`) | Composant `ds-space-switcher` | Étendre `SpaceDisplayType` et le template, une seule fois pour tous les projets. |
+
+---
+
+## 7. Points d'attention
+
+- **Filtrage d'interface uniquement.** `hasAppRights` décode le token **sans vérifier sa signature**. Les droits servent à afficher ou masquer des liens, **jamais** à protéger une route ou une donnée : l'autorisation est appliquée côté serveur.
+- **Pas de réactivité propre.** Le service n'est pas réactif : si les droits ou les univers changent, c'est au parent de rappeler `buildGroups()` et `resolveCurrentSpaceId()` (voir le `computed` basé sur la navigation, section 5).
+- **Ids du preset.** Le service et les tests s'appuient sur les ids générés par le preset : `mh-sante-prev`, `mh-epargne`, `mh` (items) et `malakoff-humanis` (groupe). Ne les modifie pas sans mettre à jour le service.
+- **URL Épargne.** `environment.urlEpargne` doit être définie pour chaque environnement dans `env.js`.
+- **Univers Malakoff sans `PAR_ECP`.** Dans ce cas, aucun espace n'est marqué comme courant (voir RG5).
+
+---
+
+## 8. Tests
+
+Les tests unitaires (Jest) simulent `UserService`, `AccountUniverseService`, `Router` et `Location`, et utilisent le **vrai preset** Malakoff. Ils couvrent :
+
+- chaque combinaison droits × univers de la section 3 ;
+- l'absence de doublon de l'univers `MALAKOFF_HUMANIS` ;
+- les cibles (`_blank` pour Épargne, aucune cible pour les liens internes) ;
+- `resolveCurrentSpaceId` pour tous les cas de la RG5 ;
+- `handleSelection` : `_blank`, route par hash (relative et absolue), autre origine, URL invalide, absence d'évènement.
+
+Si un test échoue après une modification du preset (ids ou titre), c'est le signal qu'il faut aligner le service.
